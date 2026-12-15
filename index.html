@@ -163,9 +163,11 @@ const PLAN = [
 // ── STATE ──
 const SK = 'hevy_v5';
 function initState() {
-  return { tab:'hoy', dayIndex:0, activeWorkout:null, logs:{}, restTimer:null, activeExIdx:0, progression:{}, history:[], cardioHistory:[], histSubtab:'resumen', chartExercise:null };
+  return { tab:'hoy', dayIndex:0, activeWorkout:null, logs:{}, restTimer:null, activeExIdx:0, progression:{}, coachPlans:{}, weightOverrides:{}, history:[], cardioHistory:[], histSubtab:'resumen', chartExercise:null };
 }
 let S = (() => { try { const r = localStorage.getItem(SK); return r ? JSON.parse(r) : initState(); } catch(e) { return initState(); } })();
+S.coachPlans = S.coachPlans || {};
+S.weightOverrides = S.weightOverrides || {};
 if (!Number.isInteger(S.dayIndex) || S.dayIndex < 0 || S.dayIndex >= PLAN.length) S.dayIndex = 0;
 
 function save() { try { localStorage.setItem(SK, JSON.stringify(S)); } catch(e) {} }
@@ -214,6 +216,68 @@ function updateProg(workout, logs) {
   });
 }
 
+// ── ENTRENADOR DE PROGRESIÓN (local, sin servicios externos) ──
+function coachKey(dayName, exName) { return dayName+'|'+exName; }
+function coachTarget(dayName) { return dayName.includes('Viernes') ? 1 : 2; }
+function coachWeightStep(name) {
+  return /bíceps|tríceps|face pull|laterales|mentón|militar/i.test(name) ? 1 : 2.5;
+}
+function isBodyweightOrTimed(ex) {
+  return /AMRAP|s\/lado/i.test(ex.reps) || /fondos|dominadas|sentadillas con peso corporal|elevaciones de rodillas|suitcase carry/i.test(ex.name) && ex.plannedWeight===0;
+}
+function proposedExercise(day, ex) {
+  const key=coachKey(day.name,ex.name);
+  const rec=S.coachPlans[key];
+  const override=S.weightOverrides[key];
+  return {
+    ...ex,
+    plannedWeight:Number.isFinite(override) ? override : (rec && Number.isFinite(rec.weight) ? rec.weight : ex.plannedWeight),
+    coachNote:rec ? rec.note : 'Inicio: registra peso, repeticiones y RIR para personalizar la próxima sesión.',
+    targetRir:coachTarget(day.name)
+  };
+}
+function buildSession(day) {
+  const copy=JSON.parse(JSON.stringify(day));
+  if (copy.type==='Pesas') copy.blocks.forEach(block=>block.exercises=block.exercises.map(ex=>proposedExercise(day,ex)));
+  return copy;
+}
+function learnFromSession(workout, logs) {
+  flatEx(workout.blocks).forEach(ex=>{
+    const key=coachKey(workout.name,ex.name);
+    const sets=Array.from({length:ex.sets},(_,i)=>logs[ex.name+'-'+i]).filter(Boolean);
+    const completed=sets.length===ex.sets && sets.every(x=>x.done);
+    const valid=sets.every(x=>x.rir!==null && x.rir!==undefined && Number.isFinite(+x.rir));
+    const range=parseReps(ex.reps);
+    const originalWeight=Number(sets[0]?.weight ?? ex.plannedWeight) || 0;
+    let weight=originalWeight;
+    let note='';
+    if(!completed || !valid) {
+      note='Faltan series o RIR: repetimos objetivo hasta tener datos completos.';
+    } else {
+      const avgRir=sets.reduce((sum,x)=>sum+(+x.rir),0)/sets.length;
+      const reps=sets.map(x=>+x.reps||0);
+      if(!range || isBodyweightOrTimed(ex)) {
+        note=avgRir<1 ? 'Mantén repeticiones técnicas y mejora el control; evita llegar al fallo en todas las series.' :
+          'Mantén carga y busca una repetición más si conservas buena técnica (RIR '+coachTarget(workout.name)+').';
+      } else if(reps.every(n=>n>=range.max) && avgRir>=coachTarget(workout.name)) {
+        const step=coachWeightStep(ex.name);
+        weight=Math.round((originalWeight+step)*2)/2;
+        note='Objetivo alcanzado con margen: propone subir '+step+' kg la próxima sesión.';
+      } else if(reps.some(n=>n<range.min) || avgRir<1) {
+        note='Esfuerzo elevado o repeticiones insuficientes: no subas peso; recupera el rango con técnica.';
+        if(reps.some(n=>n<range.min-2) && originalWeight>0) {
+          weight=Math.max(0,Math.round((originalWeight-coachWeightStep(ex.name))*2)/2);
+          note='Varias repeticiones por debajo del rango: propone reducir un escalón de carga.';
+        }
+      } else {
+        note='Conserva el peso y trata de sumar repeticiones sin bajar del RIR objetivo.';
+      }
+    }
+    S.coachPlans[key]={weight,note,updatedAt:new Date().toISOString()};
+    delete S.weightOverrides[key];
+  });
+}
+
 // ── TABS ──
 function setTab(tab) {
   S.tab = tab; save();
@@ -249,14 +313,14 @@ function renderHoy() {
       '<div style="color:var(--muted2);font-size:13px;margin-top:6px;">'+day.cardio.duration+' min</div>'+
       '<button class="start-btn" style="background:var(--green);" onclick="startCardio()">Registrar sesión</button></div>';
   } else {
-    const exs = flatEx(day.blocks);
+    const exs = flatEx(buildSession(day).blocks);
     el.innerHTML='<div class="card"><div class="lbl">Pesas — '+exs.length+' ejercicios</div>'+
       '<div class="card-title">'+day.name+'</div>'+
       exs.map((ex,i)=>{
         const p=S.progression[ex.name];
         return '<div class="ex-item"><div class="ex-num">'+(i+1)+'</div><div style="flex:1">'+
           '<div class="ex-name">'+ex.name+'</div>'+
-          '<div class="ex-meta">'+ex.sets+'×'+ex.reps+' · '+ex.plannedWeight+' kg'+(ex.blockType==='superserie'?' · superserie':'')+'</div>'+
+          '<div class="ex-meta">'+ex.sets+'×'+ex.reps+' · '+ex.plannedWeight+' kg · RIR objetivo '+ex.targetRir+(ex.blockType==='superserie'?' · superserie':'')+'</div>'+
           (p&&p.lastStatus?'<span class="sbadge '+p.lastStatus+'" style="margin-top:4px;font-size:11px;">'+p.lastStatus+'</span>':'')+
           '</div></div>';
       }).join('')+
@@ -274,19 +338,19 @@ function renderPlan() {
         '<div style="margin-top:6px;">'+zones+'</div>'+
         '<div style="color:var(--muted2);font-size:13px;margin-top:8px;">'+day.cardio.notes+'</div></div>';
     }
-    return '<div class="card"><div class="lbl">'+day.day+'</div><div class="card-title">'+day.name+'</div>'+
+    return '<div class="card"><div class="lbl">'+day.day+'</div><div class="card-title">'+day.name+'</div><div style="font-size:12px;color:var(--muted2);margin-bottom:8px;">Plan propuesto según tus series anteriores · RIR objetivo '+coachTarget(day.name)+'</div>'+
       day.blocks.map((block,bi)=>'<div class="plan-block">'+
         '<div class="plan-block-lbl">'+(block.type==='superserie'?'Superserie':'Bloque')+' · '+block.rest+'s descanso</div>'+
         block.exercises.map((ex,ei)=>'<div class="plan-row"><div>'+
           '<div style="font-weight:600;">'+ex.name+'</div>'+
           '<div style="font-size:13px;color:var(--muted2);">'+ex.sets+'×'+ex.reps+'</div>'+
-          ((S.progression[ex.name]&&S.progression[ex.name].nextAction)?'<div style="font-size:12px;color:var(--amber);margin-top:2px;">'+S.progression[ex.name].nextAction+'</div>':'')+
-          '</div><input class="plan-w" type="number" value="'+ex.plannedWeight+'" step="1" onchange="updateWeight('+di+','+bi+','+ei+',this.value)"/></div>'
+          '<div style="font-size:12px;color:var(--amber);margin-top:2px;">'+proposedExercise(day,ex).coachNote+'</div>'+
+          '</div><input class="plan-w" type="number" value="'+proposedExercise(day,ex).plannedWeight+'" step="0.5" onchange="updateWeight('+di+','+bi+','+ei+',this.value)"/></div>'
         ).join('')+'</div>'
       ).join('')+'</div>';
   }).join('');
 }
-function updateWeight(di,bi,ei,val) { PLAN[di].blocks[bi].exercises[ei].plannedWeight=+val||0; save(); }
+function updateWeight(di,bi,ei,val) { const day=PLAN[di]; const ex=day.blocks[bi].exercises[ei]; const n=Number(val); if(Number.isFinite(n)&&n>=0){S.weightOverrides[coachKey(day.name,ex.name)]=n;save();renderHoy();} }
 
 // ── BACKUP: EXPORT / IMPORT ──
 function exportBackup() {
@@ -327,6 +391,8 @@ function handleImportFile(input) {
         return;
       }
       S = payload.state;
+      S.coachPlans = S.coachPlans || {};
+      S.weightOverrides = S.weightOverrides || {};
       // Restore planned weights into PLAN if present
       if (Array.isArray(payload.plan)) {
         payload.plan.forEach((day, di) => {
@@ -603,7 +669,7 @@ function drawExerciseChart(series, name) {
 
 // ── WORKOUT ──
 function startWorkout() {
-  S.activeWorkout=JSON.parse(JSON.stringify(PLAN[S.dayIndex]));
+  S.activeWorkout=buildSession(PLAN[S.dayIndex]);
   S.logs={}; S.restTimer=null; S.activeExIdx=0;
   stopRest(); save(); setTab('entreno');
 }
@@ -663,11 +729,12 @@ function renderFocused(ex, setIdx) {
     '<div class="focus-body">'+
       '<div class="focus-exname">'+ex.name+'</div>'+
       '<div class="focus-serie">Serie '+(setIdx+1)+' de '+ex.sets+'</div>'+
-      '<div class="focus-target">'+ex.reps+' reps · objetivo '+ex.plannedWeight+' kg</div>'+
-      (hint!=='Primera sesión — registra y veremos.'?'<div class="focus-hint">'+hint+'</div>':'')+
+      '<div class="focus-target">'+ex.reps+' reps · objetivo '+ex.plannedWeight+' kg · RIR '+(ex.targetRir??2)+'</div>'+
+      (ex.coachNote?'<div class="focus-hint">📈 '+ex.coachNote+'</div>':'')+
       '<div class="focus-inputs">'+
         '<div class="focus-field"><label>Reps</label><input id="f-reps" type="number" inputmode="numeric" placeholder="—" value="'+(existing.reps||'')+'"/></div>'+
-        '<div class="focus-field"><label>Kg</label><input id="f-kg" type="number" inputmode="decimal" step="0.5" placeholder="'+ex.plannedWeight+'" value="'+(existing.weight!=null?existing.weight:ex.plannedWeight)+'"/></div>'+
+        '<div class="focus-field"><label>Kg</label><input id="f-kg" type="number" inputmode="decimal" step="0.5" placeholder="'+ex.plannedWeight+'" value="'+(existing.weight!=null?existing.weight:ex.plannedWeight)+'"/></div>'+ 
+        '<div class="focus-field"><label>RIR (0–5)</label><input id="f-rir" type="number" inputmode="numeric" min="0" max="5" step="1" placeholder="'+(ex.targetRir??2)+'" value="'+(existing.rir??'')+'"/></div>'+
       '</div>'+
       '<div class="mic-row">'+
         '<button class="mic-btn" id="mic-btn" onclick="toggleVoice()">🎙️</button>'+
@@ -761,7 +828,11 @@ function confirmSet(exName, setIdx, plannedWeight, restSecs, totalSets) {
   const ke=document.getElementById('f-kg');
   const reps=re?re.value:'';
   const kg=ke?ke.value:plannedWeight;
-  S.logs[exName+'-'+setIdx]={reps:reps, weight:+(kg)||plannedWeight, done:true};
+  const rirInput=document.getElementById('f-rir');
+  const rirText=rirInput?.value.trim()||'';
+  if(!reps || +reps<0 || !Number.isFinite(+reps)){alert('Introduce las repeticiones de esta serie.');return;}
+  if(rirText!=='' && (!Number.isInteger(+rirText)||+rirText<0||+rirText>5)){alert('RIR debe estar entre 0 y 5.');return;}
+  S.logs[exName+'-'+setIdx]={reps:+reps,weight:kg===''?plannedWeight:Number(kg),rir:rirText===''?null:+rirText,done:true};
   save(); stopRec();
   const exs=flatEx(S.activeWorkout.blocks);
   const allDoneNow=Object.values(S.logs).filter(x=>x&&x.done).length===exs.reduce((a,e)=>a+e.sets,0);
@@ -813,6 +884,7 @@ function finishWorkout(){
   const summaries={};
   exs.forEach(ex=>{const p=evalPerf(ex,S.logs);summaries[ex.name]={status:p.status,lastWeight:(S.logs[ex.name+'-0']||{}).weight??ex.plannedWeight};});
   updateProg(S.activeWorkout,S.logs);
+  learnFromSession(S.activeWorkout,S.logs);
   S.history.unshift({id:String(Date.now()),date:new Date().toLocaleString('es-ES'),workout:S.activeWorkout.name,type:'Pesas',logs:{...S.logs},exerciseSummaries:summaries});
   resetWorkout(); setTab('historial');
 }
